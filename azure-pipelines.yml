@@ -1,0 +1,68 @@
+# Build manylinux x86_64 wheels for `deepfilterlib` (the pyDF crate) and publish
+# them to the Azure Artifacts feed `MachineLearning`.
+#
+# Wheels are tagged `0.5.6+altavo.1` (set in pyDF/pyproject.toml) so they satisfy
+# downstream `deepfilterlib==0.5.6` pins while being marked as internal rebuilds.
+#
+# Manual trigger only: publishing is irreversible (the feed is immutable), so we
+# don't auto-publish on every push. Run it from the Azure DevOps "Pipelines" UI.
+# To add more interpreters later, extend the `matrix` below (e.g. py313: ...).
+
+trigger: none
+pr: none
+
+pool:
+  vmImage: ubuntu-22.04
+
+strategy:
+  matrix:
+    py312:
+      pythonVersion: '3.12'
+
+steps:
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '$(pythonVersion)'
+    displayName: 'Use Python $(pythonVersion)'
+
+  # Microsoft-hosted ubuntu images ship a Rust toolchain; print versions so any
+  # toolchain issue is obvious in the logs.
+  - script: |
+      set -euo pipefail
+      rustc --version
+      cargo --version
+      python -m pip install --upgrade pip
+      pip install "maturin[zig]" twine
+      maturin --version
+    displayName: 'Set up build tooling (maturin + zig)'
+
+  # `--zig` links against an old glibc via Zig, yielding manylinux-compatible
+  # wheels on a plain Ubuntu agent (no Docker container required).
+  - script: |
+      set -euo pipefail
+      maturin build --release \
+        -m pyDF/Cargo.toml \
+        -i python$(pythonVersion) \
+        --zig \
+        --target x86_64-unknown-linux-gnu \
+        --out dist
+      ls -l dist/
+    displayName: 'Build manylinux wheel'
+
+  # Authenticates twine to the project-scoped feed and writes a .pypirc to
+  # $(PYPIRC_PATH). Requires the build service identity to have Contributor (or
+  # higher) permission on the MachineLearning feed — see notes in the chat.
+  - task: TwineAuthenticate@1
+    inputs:
+      artifactFeed: 'ClinicalDemonstrator/MachineLearning'
+    displayName: 'Authenticate to MachineLearning feed'
+
+  # --skip-existing makes re-runs idempotent: the immutable feed rejects a
+  # re-upload of an identical filename, which would otherwise fail the build.
+  - script: |
+      set -euo pipefail
+      python -m twine upload -r MachineLearning \
+        --config-file $(PYPIRC_PATH) \
+        --skip-existing \
+        dist/*.whl
+    displayName: 'Publish wheel to MachineLearning'
